@@ -33,6 +33,7 @@ import {
   createSession,
   getSessionUserId,
   inspectSession,
+  renewSession,
   findQuietSessions,
   parseCookies,
   purgeExpiredSessions,
@@ -344,6 +345,12 @@ app.get('/api/me', async (c) => {
   // for a fortnight, and one reader would outweigh every other in the records.
   if (lookup.outcome === 'expired' || lookup.outcome === 'unknown_token') {
     appendSetCookie(c, buildSessionCookie(c.env, '', { clear: true }));
+  }
+
+  if (lookup.outcome === 'valid' && token) {
+    if (await renewSession(c.env, lookup.sessionId, lookup.expiresAt)) {
+      appendSetCookie(c, buildSessionCookie(c.env, token));
+    }
   }
 
   if (userId) {

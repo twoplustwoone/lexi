@@ -92,6 +92,32 @@ export async function inspectSession(env: Env, token: string | null): Promise<Se
     : { outcome: 'valid', ...common };
 }
 
+/**
+ * A session expires after SESSION_TTL_DAYS without use, not that long after
+ * sign-in. Renewing writes a row and a cookie, so a session already renewed
+ * within the last day is left alone.
+ */
+const RENEWAL_INTERVAL_DAYS = 1;
+
+/** Returns true when the session's term was restarted and its cookie must be re-sent. */
+export async function renewSession(
+  env: Env,
+  sessionId: string,
+  expiresAt: string
+): Promise<boolean> {
+  const ttlDays = Number(env.SESSION_TTL_DAYS || '30');
+  const now = DateTime.utc();
+  if (DateTime.fromISO(expiresAt) > now.plus({ days: ttlDays - RENEWAL_INTERVAL_DAYS })) {
+    return false;
+  }
+  const result = await env.DB.prepare(
+    'UPDATE sessions SET expires_at = ? WHERE id = ? AND expires_at > ?'
+  )
+    .bind(now.plus({ days: ttlDays }).toISO(), sessionId, now.toISO())
+    .run();
+  return (result.meta?.changes ?? 0) > 0;
+}
+
 export async function getSessionUserId(env: Env, token: string | null): Promise<string | null> {
   const lookup = await inspectSession(env, token);
   return lookup.outcome === 'valid' ? lookup.userId : null;
