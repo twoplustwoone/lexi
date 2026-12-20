@@ -2,7 +2,10 @@ import { DateTime } from 'luxon';
 
 import { Env } from '../env';
 import { base64UrlEncode } from '../utils/base64';
-import { hashToken, randomBytes } from '../utils/crypto';
+import { hmac } from '@noble/hashes/hmac';
+import { sha256 } from '@noble/hashes/sha256';
+
+import { hashToken, randomBytes, timingSafeEqual } from '../utils/crypto';
 
 export interface SessionRecord {
   id: string;
@@ -14,8 +17,7 @@ export async function createSession(
   env: Env,
   userId: string
 ): Promise<{ token: string } & SessionRecord> {
-  const tokenBytes = randomBytes(32);
-  const token = base64UrlEncode(tokenBytes);
+  const token = newToken();
   const tokenHash = hashToken(token, env.SESSION_SECRET);
   const now = DateTime.utc();
   const expiresAt = now.plus({ days: Number(env.SESSION_TTL_DAYS || '30') }).toISO();
@@ -116,6 +118,88 @@ export async function renewSession(
     .bind(now.plus({ days: ttlDays }).toISO(), sessionId, now.toISO())
     .run();
   return (result.meta?.changes ?? 0) > 0;
+}
+
+function newToken(): string {
+  return base64UrlEncode(randomBytes(32));
+}
+
+function restoreSignature(env: Env, sessionId: string): Uint8Array {
+  return hmac(sha256, env.SESSION_SECRET, `restore:${sessionId}`);
+}
+
+/**
+ * The session's backup key: its id and a signature over it. The same session
+ * always yields the same key, so asking twice, from two tabs, or after a lost
+ * response cannot leave the device holding a key the server no longer honours.
+ * It dies with the session row.
+ */
+export function restoreKeyFor(env: Env, sessionId: string): string {
+  return `${sessionId}.${base64UrlEncode(restoreSignature(env, sessionId))}`;
+}
+
+/** The session id a backup key names, or null when its signature does not check out. */
+export function sessionIdFromRestoreKey(env: Env, restoreKey: string): string | null {
+  const [sessionId, signature, extra] = restoreKey.split('.');
+  if (!sessionId || !signature || extra !== undefined) {
+    return null;
+  }
+  const expected = new TextEncoder().encode(base64UrlEncode(restoreSignature(env, sessionId)));
+  return timingSafeEqual(expected, new TextEncoder().encode(signature)) ? sessionId : null;
+}
+
+export type RestoreResult =
+  | { outcome: 'unknown_key' }
+  | { outcome: 'expired'; sessionId: string; userId: string }
+  | {
+      outcome: 'restored';
+      token: string;
+      sessionId: string;
+      userId: string;
+      createdAt: string;
+      lastSeenAt: string | null;
+    };
+
+/**
+ * Mints a new cookie token for the session the backup key names, and restarts
+ * its term. The old token stops working, since only its hash was ever stored.
+ */
+export async function restoreSession(env: Env, restoreKey: string): Promise<RestoreResult> {
+  const sessionId = sessionIdFromRestoreKey(env, restoreKey);
+  if (!sessionId) {
+    return { outcome: 'unknown_key' };
+  }
+  const row = (await env.DB.prepare(
+    'SELECT user_id, created_at, expires_at, last_seen_at FROM sessions WHERE id = ? LIMIT 1'
+  )
+    .bind(sessionId)
+    .first()) as {
+    user_id: string;
+    created_at: string;
+    expires_at: string;
+    last_seen_at: string | null;
+  } | null;
+  if (!row) {
+    return { outcome: 'unknown_key' };
+  }
+  const now = DateTime.utc();
+  if (row.expires_at <= now.toISO()) {
+    return { outcome: 'expired', sessionId, userId: row.user_id };
+  }
+
+  const token = newToken();
+  const ttlDays = Number(env.SESSION_TTL_DAYS || '30');
+  await env.DB.prepare('UPDATE sessions SET token_hash = ?, expires_at = ? WHERE id = ?')
+    .bind(hashToken(token, env.SESSION_SECRET), now.plus({ days: ttlDays }).toISO(), sessionId)
+    .run();
+  return {
+    outcome: 'restored',
+    token,
+    sessionId,
+    userId: row.user_id,
+    createdAt: row.created_at,
+    lastSeenAt: row.last_seen_at,
+  };
 }
 
 export async function getSessionUserId(env: Env, token: string | null): Promise<string | null> {
@@ -226,12 +310,25 @@ export async function findQuietSessions(
   return quiet;
 }
 
-export async function clearSession(env: Env, token: string | null): Promise<void> {
-  if (!token) {
-    return;
+/**
+ * Ends the session the cookie names and the one the backup key names. Usually
+ * they are the same row. They differ when someone else traded a copy of the
+ * key for a cookie, which re-minted the token, and the key is then the only
+ * way this device can still reach the session to end it.
+ */
+export async function clearSession(
+  env: Env,
+  token: string | null,
+  restoreKey: string | null = null
+): Promise<void> {
+  if (token) {
+    const tokenHash = hashToken(token, env.SESSION_SECRET);
+    await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
   }
-  const tokenHash = hashToken(token, env.SESSION_SECRET);
-  await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+  const sessionId = restoreKey ? sessionIdFromRestoreKey(env, restoreKey) : null;
+  if (sessionId) {
+    await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(sessionId).run();
+  }
 }
 
 export function buildSessionCookie(

@@ -2,7 +2,7 @@ import { SessionObservation, isUnwantedSessionLoss } from '@lexi/shared';
 
 import { Env } from '../env';
 import { logInfo, logWarn } from '../notifications/logger';
-import { SessionLookup, parseCookies, touchSession } from './sessions';
+import { RestoreResult, SessionLookup, parseCookies, touchSession } from './sessions';
 
 /**
  * Recording why sessions end.
@@ -63,6 +63,8 @@ export interface RequestFingerprint {
   /** `standalone` for an installed PWA — the shape iOS evicts hardest. */
   clientDisplay: string | null;
   platform: string;
+  /** iOS and Android only. An OS update between two sightings is a suspect for lost cookies. */
+  osVersion: string | null;
 }
 
 function platformOf(userAgent: string | null): string {
@@ -72,6 +74,14 @@ function platformOf(userAgent: string | null): string {
   if (/Macintosh/i.test(userAgent)) return 'macos';
   if (/Windows/i.test(userAgent)) return 'windows';
   return 'other';
+}
+
+function osVersionOf(userAgent: string | null): string | null {
+  if (!userAgent) return null;
+  const ios = /(?:iPhone|CPU) OS (\d+(?:_\d+)*)/.exec(userAgent);
+  if (ios) return ios[1].replace(/_/g, '.');
+  const android = /Android (\d+(?:\.\d+)*)/.exec(userAgent);
+  return android ? android[1] : null;
 }
 
 function expectationOf(header: string | null): RequestFingerprint['clientExpectation'] {
@@ -103,6 +113,7 @@ export function describeRequest(request: Request): RequestFingerprint {
     clientExpectation: expectationOf(request.headers.get('x-client-session')),
     clientDisplay: request.headers.get('x-client-display'),
     platform: platformOf(userAgent),
+    osVersion: osVersionOf(userAgent),
   };
 }
 
@@ -280,5 +291,64 @@ export async function recordSessionCleared(
     'Signed out at the reader’s request',
     { outcome: 'signed_out', sessionId: params.sessionId, ...describeRequest(request) },
     params.userId ?? undefined
+  );
+}
+
+/**
+ * A device that believes it is signed in started the app without its session
+ * cookie. Startup registers the anonymous identity before anything else, so
+ * this request carries the cookie jar as the browser left it: `anon_id`
+ * missing as well means every cookie went, `anon_id` present means only the
+ * session cookie did. Later requests cannot tell, because this one re-sets
+ * `anon_id`.
+ */
+export async function recordStartupWithoutSessionCookie(
+  env: Env,
+  request: Request,
+  anonId: string | null
+): Promise<void> {
+  await logInfo(
+    env,
+    'auth',
+    'A signed-in device started without its session cookie',
+    { outcome: 'started_without_session_cookie', ...describeRequest(request) },
+    anonId ?? undefined
+  );
+}
+
+/**
+ * The app traded its backup key for a new session cookie, or was refused.
+ * `clientLastAuthenticatedAt` is the device's own clock for the last time the
+ * cookie worked, which is finer than the sampled `last_seen_at` and brackets
+ * when the cookie went missing.
+ */
+export async function recordSessionRestore(
+  env: Env,
+  request: Request,
+  result: RestoreResult,
+  clientLastAuthenticatedAt: string | null
+): Promise<void> {
+  const metadata: Record<string, unknown> = {
+    outcome: result.outcome === 'restored' ? 'restored' : `restore_refused_${result.outcome}`,
+    clientLastAuthenticatedAt,
+    ...describeRequest(request),
+  };
+  if (result.outcome !== 'unknown_key') {
+    metadata.sessionId = result.sessionId;
+  }
+  if (result.outcome === 'restored') {
+    metadata.sessionCreatedAt = result.createdAt;
+    metadata.sessionLastSeenAt = result.lastSeenAt;
+    metadata.ageDays = daysBetween(result.createdAt, Date.now());
+  }
+  const userId = result.outcome === 'unknown_key' ? undefined : result.userId;
+  await logInfo(
+    env,
+    'auth',
+    result.outcome === 'restored'
+      ? 'Session cookie was missing; restored from the device’s backup key'
+      : 'Backup key refused',
+    metadata,
+    userId
   );
 }

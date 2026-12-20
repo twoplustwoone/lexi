@@ -21,9 +21,13 @@ import {
 import {
   getAnonymousId,
   getDisplayMode,
+  getLastAuthenticatedAt,
+  getRestoreKey,
   getSessionExpectation,
   getTimeZone,
   setAnonymousId,
+  setLastAuthenticatedAt,
+  setRestoreKey,
   setSessionExpectation,
 } from './identity';
 
@@ -154,18 +158,78 @@ export async function resetAnonymousIdentity(): Promise<void> {
   }
 }
 
-export async function fetchMe(): Promise<{
+interface MeResponse {
   user_id: string | null;
   is_authenticated: boolean;
   is_anonymous: boolean;
   is_admin: boolean;
-}> {
-  const me = await apiFetch<{
-    user_id: string | null;
-    is_authenticated: boolean;
-    is_anonymous: boolean;
-    is_admin: boolean;
-  }>('/me');
+}
+
+/**
+ * Trades the backup key for a new session cookie. Only the server's refusal
+ * drops the key; any other failure leaves it, and the device's claim to a
+ * session, for the next launch to try again.
+ */
+async function restoreSessionFromBackup(
+  restoreKey: string
+): Promise<'restored' | 'refused' | 'failed'> {
+  try {
+    const response = await fetch(`${API_BASE}/auth/restore`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Session': getSessionExpectation(),
+        'X-Client-Display': getDisplayMode(),
+      },
+      credentials: 'include',
+      body: JSON.stringify({
+        restore_key: restoreKey,
+        last_authenticated_at: getLastAuthenticatedAt(),
+      }),
+    });
+    if (response.status === 401) {
+      setRestoreKey(null);
+      return 'refused';
+    }
+    return response.ok ? 'restored' : 'failed';
+  } catch {
+    return 'failed';
+  }
+}
+
+async function ensureRestoreKey(): Promise<void> {
+  if (getRestoreKey()) return;
+  const payload = await apiFetch<{ restore_key: string }>('/auth/restore-key', {
+    method: 'POST',
+  });
+  setRestoreKey(payload.restore_key);
+}
+
+/**
+ * Restoring re-mints the session token, so two tabs restoring at once can
+ * leave the browser holding the token the other one replaced. One tab at a
+ * time asks; the next one finds the cookie the first restored.
+ */
+export async function fetchMe(): Promise<MeResponse> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  return locks ? await locks.request('lexi-session', askWhoIAm) : askWhoIAm();
+}
+
+async function askWhoIAm(): Promise<MeResponse> {
+  let me = await apiFetch<MeResponse>('/me');
+  const restoreKey = getRestoreKey();
+  let retryRestoreLater = false;
+  if (!me.is_authenticated && getSessionExpectation() === 'expected' && restoreKey) {
+    const outcome = await restoreSessionFromBackup(restoreKey);
+    if (outcome === 'restored') {
+      me = await apiFetch<MeResponse>('/me');
+    }
+    retryRestoreLater = outcome === 'failed';
+  }
+  if (me.is_authenticated) {
+    setLastAuthenticatedAt(new Date().toISOString());
+    await ensureRestoreKey().catch(() => {});
+  }
   // Kept in step with the server on every ask, in both directions.
   //
   // Setting it here as well as at sign-in means a device that was already
@@ -174,7 +238,9 @@ export async function fetchMe(): Promise<{
   // believe I have a session", and the server has just said otherwise, so
   // every later app open would otherwise report the same loss again — enough
   // repeats from one reader to outweigh everyone else and pick the verdict.
-  setSessionExpectation(me.is_authenticated);
+  if (!retryRestoreLater) {
+    setSessionExpectation(me.is_authenticated);
+  }
   return me;
 }
 
@@ -303,9 +369,15 @@ export function getClientType(): 'web' | 'pwa' {
   return isStandalone ? 'pwa' : 'web';
 }
 
+/** A new session replaces the old one, so its backup key is dropped and fetchMe issues another. */
+function markSignedIn(): void {
+  setSessionExpectation(true);
+  setRestoreKey(null);
+}
+
 export async function signUpEmailPassword(email: string, password: string): Promise<void> {
   await apiFetch('/auth/signup', { method: 'POST', body: JSON.stringify({ email, password }) });
-  setSessionExpectation(true);
+  markSignedIn();
 }
 
 export async function loginEmailPassword(identifier: string, password: string): Promise<void> {
@@ -313,7 +385,7 @@ export async function loginEmailPassword(identifier: string, password: string): 
     method: 'POST',
     body: JSON.stringify({ identifier, password }),
   });
-  setSessionExpectation(true);
+  markSignedIn();
 }
 
 export async function getAuthMethods(email: string): Promise<AuthMethodsResponse> {
@@ -332,16 +404,20 @@ export async function verifyEmailCode(email: string, code: string): Promise<void
     method: 'POST',
     body: JSON.stringify({ email, code }),
   });
-  setSessionExpectation(true);
+  markSignedIn();
 }
 
 export async function loginWithGoogle(idToken: string): Promise<void> {
   await apiFetch('/auth/google', { method: 'POST', body: JSON.stringify({ id_token: idToken }) });
-  setSessionExpectation(true);
+  markSignedIn();
 }
 
 export async function logout(): Promise<void> {
-  await apiFetch('/auth/logout', { method: 'POST' });
+  await apiFetch('/auth/logout', {
+    method: 'POST',
+    body: JSON.stringify({ restore_key: getRestoreKey() }),
+  });
+  setRestoreKey(null);
   // Cleared last: from here on, a missing session is expected rather than a fault.
   setSessionExpectation(false);
 }

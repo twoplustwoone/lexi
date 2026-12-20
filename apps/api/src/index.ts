@@ -22,7 +22,13 @@ import {
 import { buildServerEvent, recordEvent } from './analytics';
 import { sendEmailCode } from './auth/email';
 import { verifyGoogleIdToken } from './auth/google';
-import { recordSessionCheck, recordSessionCleared, recordSessionCreated } from './auth/diagnostics';
+import {
+  recordSessionCheck,
+  recordSessionCleared,
+  recordSessionCreated,
+  recordSessionRestore,
+  recordStartupWithoutSessionCookie,
+} from './auth/diagnostics';
 import { resolveAnonymousId, resolveUserId } from './auth/identity';
 import { mergeAnonymousIntoUser } from './auth/merge';
 import { buildExpiry, createCodeHash, generateNumericCode } from './auth/otp';
@@ -34,6 +40,8 @@ import {
   getSessionUserId,
   inspectSession,
   renewSession,
+  restoreKeyFor,
+  restoreSession,
   findQuietSessions,
   parseCookies,
   purgeExpiredSessions,
@@ -269,6 +277,10 @@ app.post('/api/identity/anonymous', async (c) => {
   const requestedId = parsed.id ?? null;
   const candidateId = cookieId ?? headerId ?? requestedId;
   const idSource = cookieId ? 'cookie' : headerId ? 'header' : requestedId ? 'body' : 'generated';
+
+  if (c.req.header('x-client-session') === 'expected' && !cookies.session) {
+    background(c, 'startup record', recordStartupWithoutSessionCookie(c.env, c.req.raw, cookieId));
+  }
 
   let userId = candidateId ?? crypto.randomUUID();
   const existing = candidateId ? await getUserById(c.env, candidateId) : null;
@@ -1235,6 +1247,45 @@ app.post('/api/auth/google', async (c) => {
   return c.json({ ok: true, user_id: userId });
 });
 
+app.post('/api/auth/restore-key', async (c) => {
+  const cookies = parseCookies(c.req.header('cookie') ?? null);
+  const lookup = await inspectSession(c.env, cookies.session ?? null);
+  if (lookup.outcome !== 'valid') {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+  return c.json({ restore_key: restoreKeyFor(c.env, lookup.sessionId) });
+});
+
+app.post('/api/auth/restore', async (c) => {
+  // A cross-site form can post text/plain without a CORS preflight, and would
+  // sign this browser into whatever session the form's key names.
+  if (!(c.req.header('content-type') ?? '').startsWith('application/json')) {
+    return c.json({ error: 'Unsupported Media Type' }, 415);
+  }
+  const ip = normalizeKeyPart(getClientIp(c.req.raw) ?? 'unknown');
+  const rateLimitResponse = await enforceRateLimit(c, `rl:auth:restore:ip:${ip}`, 10, 60, { ip });
+  if (rateLimitResponse) {
+    return rateLimitResponse;
+  }
+  const parsed = z
+    .object({
+      restore_key: z.string().min(1).max(128),
+      last_authenticated_at: z.string().max(64).nullable().optional(),
+    })
+    .parse(await c.req.json());
+  const result = await restoreSession(c.env, parsed.restore_key);
+  background(
+    c,
+    'restore record',
+    recordSessionRestore(c.env, c.req.raw, result, parsed.last_authenticated_at ?? null)
+  );
+  if (result.outcome !== 'restored') {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+  appendSetCookie(c, buildSessionCookie(c.env, result.token));
+  return c.json({ ok: true });
+});
+
 app.post('/api/auth/logout', async (c) => {
   const cookies = parseCookies(c.req.header('cookie') ?? null);
   const token = cookies.session ?? null;
@@ -1243,7 +1294,9 @@ app.post('/api/auth/logout', async (c) => {
     lookup.outcome === 'valid' || lookup.outcome === 'expired'
       ? { sessionId: lookup.sessionId, userId: lookup.userId }
       : { sessionId: null, userId: null };
-  await clearSession(c.env, token);
+  const body = (await c.req.json().catch(() => null)) as { restore_key?: unknown } | null;
+  const restoreKey = typeof body?.restore_key === 'string' ? body.restore_key : null;
+  await clearSession(c.env, token, restoreKey);
   appendSetCookie(c, buildSessionCookie(c.env, '', { clear: true }));
   // Recorded so a sign-out the reader asked for is never read as a failure —
   // by name, so the session is excluded from the ones that went quiet.
