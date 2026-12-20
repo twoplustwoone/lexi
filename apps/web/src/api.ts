@@ -205,7 +205,17 @@ async function ensureRestoreKey(): Promise<void> {
   setRestoreKey(payload.restore_key);
 }
 
+/**
+ * Restoring re-mints the session token, so two tabs restoring at once can
+ * leave the browser holding the token the other one replaced. One tab at a
+ * time asks; the next one finds the cookie the first restored.
+ */
 export async function fetchMe(): Promise<MeResponse> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  return locks ? await locks.request('lexi-session', askWhoIAm) : askWhoIAm();
+}
+
+async function askWhoIAm(): Promise<MeResponse> {
   let me = await apiFetch<MeResponse>('/me');
   const restoreKey = getRestoreKey();
   let retryRestoreLater = false;

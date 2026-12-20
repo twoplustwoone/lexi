@@ -18,6 +18,8 @@ class MemoryStorage {
 /** Stands in for the API and the browser's cookie jar, which the test can empty. */
 class FakeServer {
   cookie: string | null = null;
+  storedToken: string | null = null;
+  private minted = 0;
   sessionAlive = false;
   restoreFails = false;
   restoreBodies: Array<Record<string, unknown>> = [];
@@ -26,6 +28,10 @@ class FakeServer {
 
   dropCookie() {
     this.cookie = null;
+  }
+
+  private get signedIn() {
+    return this.cookie !== null && this.cookie === this.storedToken;
   }
 
   fetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
@@ -38,14 +44,14 @@ class FakeServer {
 
     if (path === '/me') {
       return json({
-        user_id: this.cookie ? 'user-1' : 'anon-1',
-        is_authenticated: this.cookie !== null,
-        is_anonymous: this.cookie === null,
+        user_id: this.signedIn ? 'user-1' : 'anon-1',
+        is_authenticated: this.signedIn,
+        is_anonymous: !this.signedIn,
         is_admin: false,
       });
     }
     if (path === '/auth/restore-key') {
-      return this.cookie ? json({ restore_key: this.key }) : json({ error: 'Unauthorized' }, 401);
+      return this.signedIn ? json({ restore_key: this.key }) : json({ error: 'Unauthorized' }, 401);
     }
     if (path === '/auth/restore') {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -54,7 +60,12 @@ class FakeServer {
       if (!this.sessionAlive || body.restore_key !== this.key) {
         return json({ error: 'Unauthorized' }, 401);
       }
-      this.cookie = 'restored';
+      // The row takes this token now, but the browser stores the cookie only
+      // when the response lands. The first restore's response lands last.
+      const token = `restored-${++this.minted}`;
+      this.storedToken = token;
+      await new Promise((resolve) => setTimeout(resolve, this.minted === 1 ? 20 : 0));
+      this.cookie = token;
       return json({ ok: true });
     }
     if (path === '/auth/logout') {
@@ -67,6 +78,18 @@ class FakeServer {
   };
 }
 
+/** One holder at a time, in request order, like the browser's lock shared across tabs. */
+function fakeLocks() {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    request<T>(_name: string, work: () => Promise<T>): Promise<T> {
+      const run = tail.then(work, work);
+      tail = run.catch(() => {});
+      return run;
+    },
+  };
+}
+
 let server: FakeServer;
 
 beforeEach(() => {
@@ -75,6 +98,7 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', new MemoryStorage());
   vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) });
   vi.stubGlobal('fetch', vi.fn(server.fetch));
+  vi.stubGlobal('navigator', { locks: fakeLocks() });
 });
 
 afterEach(() => {
@@ -85,6 +109,7 @@ async function signedInDevice() {
   const api = await import('./api');
   const identity = await import('./identity');
   server.cookie = 'original';
+  server.storedToken = 'original';
   server.sessionAlive = true;
   identity.setSessionExpectation(true);
   expect((await api.fetchMe()).is_authenticated).toBe(true);
@@ -105,6 +130,16 @@ describe('fetchMe with a backup key', () => {
     expect(server.restoreBodies).toEqual([
       { restore_key: server.key, last_authenticated_at: lastSignedIn },
     ]);
+  });
+
+  it('two tabs restoring at once both end up signed in', async () => {
+    const { api } = await signedInDevice();
+    server.dropCookie();
+
+    const [first, second] = await Promise.all([api.fetchMe(), api.fetchMe()]);
+
+    expect([first.is_authenticated, second.is_authenticated]).toEqual([true, true]);
+    expect(server.restoreBodies).toHaveLength(1);
   });
 
   it('drops a refused key and reports the reader signed out', async () => {
